@@ -1,8 +1,14 @@
 'use strict';
 
-const CSV_URL = 'https://docs.google.com/spreadsheets/d/e/2PACX-1vSrZ3P8xU1MVKV9gd-mAVXCs2Qkgg7HcndbL_d-fD27wKP6Jp9s_qi5rsIkA83QQ0lng7YPsrLP9O1e/pub?gid=846289908&single=true&output=csv';
+const PUB_URL = 'https://docs.google.com/spreadsheets/d/e/2PACX-1vSrZ3P8xU1MVKV9gd-mAVXCs2Qkgg7HcndbL_d-fD27wKP6Jp9s_qi5rsIkA83QQ0lng7YPsrLP9O1e/pub';
+// Reiter im Google Sheet „Business English Vokabel-Log“
+const SOURCES = [
+  { kind: 'vocab', gid: '846289908', title: 'Vokabelliste', column: 'Vokabel' },
+  { kind: 'idiom', gid: '388268727', title: 'Redewendungen', column: 'Redewendung' },
+];
+const KIND_LABEL = { vocab: 'Vokabel', idiom: 'Redewendung' };
 
-const KEYS = { cache: 'vt-cache-v1', progress: 'vt-progress-v1', settings: 'vt-settings-v1' };
+const KEYS = { cache: 'vt-cache-v2', progress: 'vt-progress-v1', settings: 'vt-settings-v1' };
 const INTERVALS = [0, 1, 3, 7, 14]; // Wiederholungsabstand in Tagen für Fach 1–5
 const MAX_BOX = INTERVALS.length;
 const NEW_DAYS = 7;
@@ -11,7 +17,7 @@ const DAY = 24 * 60 * 60 * 1000;
 const state = {
   words: [],
   progress: loadJSON(KEYS.progress, {}),
-  settings: { view: 'list', area: '', scope: 'all', dir: 'en-de', ...loadJSON(KEYS.settings, {}) },
+  settings: { view: 'list', kind: '', area: '', scope: 'all', dir: 'en-de', ...loadJSON(KEYS.settings, {}) },
   session: null,
 };
 
@@ -111,27 +117,30 @@ function speakButton(text) {
 
 // ---------- Daten laden ----------
 
-function parseCsv(text) {
+function parseCsv(text, source) {
   const result = Papa.parse(text, {
     header: true,
     skipEmptyLines: 'greedy',
     transformHeader: (h) => h.replace(/^﻿/, '').trim().normalize('NFC'),
     transform: (v) => v.trim(),
   });
-  if (!result.meta.fields || !result.meta.fields.includes('Vokabel')) {
-    throw new Error('Die Tabelle hat nicht das erwartete Format (Spalte „Vokabel“ fehlt).');
+  const col = source.column;
+  if (!result.meta.fields || !result.meta.fields.includes(col)) {
+    throw new Error(`Der Reiter „${source.title}“ hat nicht das erwartete Format (Spalte „${col}“ fehlt).`);
   }
   const seen = new Set();
   const words = [];
   for (const row of result.data) {
-    if (!row.Vokabel) continue;
-    const id = makeId(row.Vokabel);
+    if (!row[col]) continue;
+    // Vokabeln behalten ihre bisherige ID, damit der Lernfortschritt erhalten bleibt
+    const id = (source.kind === 'vocab' ? '' : `${source.kind}:`) + makeId(row[col]);
     if (seen.has(id)) continue;
     seen.add(id);
     words.push({
       id,
-      en: row.Vokabel,
-      pos: row.Wortart || '',
+      kind: source.kind,
+      en: row[col],
+      pos: row.Wortart || row.Art || '',
       de: row.Deutsch || '',
       area: row.Bereich || '',
       expl: row['Erklärung'] || '',
@@ -140,48 +149,79 @@ function parseCsv(text) {
       date: parseDate(row.Datum || ''),
     });
   }
-  // Neueste zuerst
+  return words;
+}
+
+// Neueste zuerst
+function sortWords(words) {
   return words.sort((a, b) => (b.date || 0) - (a.date || 0));
+}
+
+async function fetchSource(source) {
+  // Zeitstempel + no-store, damit garantiert die aktuelle Version kommt
+  const res = await fetch(`${PUB_URL}?gid=${source.gid}&single=true&output=csv&t=${Date.now()}`, { cache: 'no-store' });
+  if (!res.ok) throw new Error(`Server antwortet mit Status ${res.status}.`);
+  const text = await res.text();
+  return { text, words: parseCsv(text, source) };
 }
 
 async function loadWords() {
   state.session = null;
   showNotice(null);
-  $('#main').replaceChildren(el('div', { class: 'state' }, el('div', { class: 'spinner' }), 'Vokabeln werden geladen …'));
+  $('#main').replaceChildren(el('div', { class: 'state' }, el('div', { class: 'spinner' }), 'Wird geladen …'));
 
   if (typeof Papa === 'undefined') {
     showError(new Error('Der CSV-Parser (PapaParse) konnte nicht geladen werden. Bitte Internetverbindung prüfen.'));
     return;
   }
 
-  try {
-    // Zeitstempel + no-store, damit garantiert die aktuelle Version kommt
-    const res = await fetch(`${CSV_URL}&t=${Date.now()}`, { cache: 'no-store' });
-    if (!res.ok) throw new Error(`Server antwortet mit Status ${res.status}.`);
-    const text = await res.text();
-    const words = parseCsv(text);
-    if (!words.length) throw new Error('In der Tabelle wurden keine Vokabeln gefunden.');
-    const loadedAt = Date.now();
-    saveJSON(KEYS.cache, { text, time: loadedAt });
-    setWords(words, loadedAt);
-  } catch (err) {
-    const cache = loadJSON(KEYS.cache, null);
-    if (cache) {
+  const cache = loadJSON(KEYS.cache, {});
+  const results = await Promise.allSettled(SOURCES.map(fetchSource));
+  const words = [];
+  const notices = [];
+  let fresh = 0;
+  let cacheTime = null;
+
+  results.forEach((result, i) => {
+    const source = SOURCES[i];
+    if (result.status === 'fulfilled') {
+      words.push(...result.value.words);
+      cache[source.kind] = { text: result.value.text, time: Date.now() };
+      fresh++;
+      return;
+    }
+    const err = result.reason;
+    const cached = cache[source.kind];
+    if (cached) {
       try {
-        setWords(parseCsv(cache.text), cache.time);
-        showNotice(`Die aktuelle Liste konnte nicht geladen werden (${err.message}). Angezeigt wird die gespeicherte Liste vom ${formatDateTime(cache.time)}.`);
+        words.push(...parseCsv(cached.text, source));
+        cacheTime = Math.min(cacheTime ?? cached.time, cached.time);
+        notices.push(`„${source.title}“ konnte nicht aktuell geladen werden (${err.message}). Angezeigt wird der Stand vom ${formatDateTime(cached.time)}.`);
         return;
       } catch {
-        // Cache unbrauchbar – Fehler unten anzeigen
+        // Cache unbrauchbar
       }
     }
-    showError(err);
+    if (source.kind === 'idiom') {
+      notices.push(`Die Redewendungen konnten nicht geladen werden (${err.message}). Prüfe in Google Sheets unter „Datei → Freigeben → Im Web veröffentlichen“, ob der Reiter „Redewendungen“ (oder das ganze Dokument) veröffentlicht ist.`);
+    } else {
+      notices.push(`„${source.title}“ konnte nicht geladen werden (${err.message}).`);
+    }
+  });
+
+  if (fresh) saveJSON(KEYS.cache, cache);
+  if (!words.length) {
+    showError(results.find((r) => r.status === 'rejected')?.reason || new Error('In der Tabelle wurden keine Einträge gefunden.'));
+    return;
   }
+  setWords(sortWords(words), cacheTime ?? Date.now());
+  showNotice(notices.join(' '));
 }
 
 function setWords(words, loadedAt) {
   state.words = words;
-  $('#loaded-at').textContent = `${words.length} Vokabeln · geladen ${formatDateTime(loadedAt)}`;
+  const idioms = words.filter((w) => w.kind === 'idiom').length;
+  $('#loaded-at').textContent = `${words.length - idioms} Vokabeln · ${idioms} Redewendungen · geladen ${formatDateTime(loadedAt)}`;
   fillSelect($('#f-area'), words.map((w) => w.area), 'area');
   fillSelect($('#f-pos'), words.map((w) => w.pos));
   render();
@@ -197,7 +237,7 @@ function fillSelect(select, values, settingKey) {
 
 function showError(err) {
   $('#main').replaceChildren(el('div', { class: 'state error' },
-    el('p', {}, 'Die Vokabeln konnten nicht geladen werden.'),
+    el('p', {}, 'Die Daten konnten nicht geladen werden.'),
     el('p', { class: 'small' }, err.message),
     location.protocol === 'file:' && el('p', { class: 'small' },
       'Hinweis: Google blockiert das Laden, wenn die Seite per Doppelklick als Datei geöffnet wird. ',
@@ -249,8 +289,9 @@ function renderStats() {
 // ---------- Filter ----------
 
 function filteredWords() {
-  const { area, scope } = state.settings;
+  const { kind, area, scope } = state.settings;
   return state.words.filter((w) =>
+    (!kind || w.kind === kind) &&
     (!area || w.area === area) &&
     (scope === 'all' || (scope === 'due' ? isDue(w) : isNew(w))));
 }
@@ -274,7 +315,7 @@ function renderDetails(w) {
   return el('div', { class: 'details' },
     el('div', { class: 'detail-head' }, el('span', { class: 'word', lang: 'en' }, w.en), speakButton(w.en)),
     el('div', { class: 'de' }, w.de),
-    el('div', { class: 'meta' }, [w.pos, w.area].filter(Boolean).join(' · ')),
+    el('div', { class: 'meta' }, metaText(w)),
     w.expl && el('p', { class: 'expl' }, w.expl),
     w.example && el('blockquote', { class: 'example', lang: 'en' }, w.example, speakButton(w.example)),
   );
@@ -287,13 +328,14 @@ function renderList() {
     (!pos || w.pos === pos) &&
     (!query || [w.en, w.de, w.expl, w.example, w.area].some((t) => t.toLowerCase().includes(query))));
 
-  if (!words.length) return el('div', { class: 'state' }, 'Keine Vokabeln für diese Auswahl.');
+  if (!words.length) return el('div', { class: 'state' }, 'Keine Einträge für diese Auswahl.');
 
   return el('div', { class: 'list' },
-    el('p', { class: 'count' }, `${words.length} ${words.length === 1 ? 'Vokabel' : 'Vokabeln'}`),
+    el('p', { class: 'count' }, countLabel(words.length)),
     words.map((w) => el('details', { class: 'item' },
       el('summary', {},
         el('span', { class: 'word', lang: 'en' }, w.en),
+        w.kind === 'idiom' && el('span', { class: 'badge idiom' }, 'Redewendung'),
         isNew(w) && el('span', { class: 'badge new' }, 'Neu'),
         el('span', { class: 'de' }, w.de),
         el('span', { class: 'box' }, boxLabel(w)),
@@ -350,11 +392,11 @@ function renderLearn() {
 function renderEmpty() {
   const { scope } = state.settings;
   const text = scope === 'due' ? 'Für heute ist nichts mehr fällig – gut gemacht! 🎉'
-    : scope === 'new' ? `Keine neuen Vokabeln in den letzten ${NEW_DAYS} Tagen.`
-    : 'Keine Vokabeln für diese Auswahl.';
+    : scope === 'new' ? `Keine neuen Einträge in den letzten ${NEW_DAYS} Tagen.`
+    : 'Keine Einträge für diese Auswahl.';
   return el('div', { class: 'state' },
     el('p', {}, text),
-    scope !== 'all' && el('button', { type: 'button', class: 'btn primary', onclick: () => setScope('all') }, 'Alle Vokabeln üben'),
+    scope !== 'all' && el('button', { type: 'button', class: 'btn primary', onclick: () => setScope('all') }, 'Alles üben'),
   );
 }
 
@@ -377,8 +419,20 @@ function wordPrompt(w, showEnglish) {
   return el('div', { class: 'prompt' },
     el('div', { class: 'prompt-word' },
       showEnglish ? [el('span', { class: 'word', lang: 'en' }, w.en), speakButton(w.en)] : el('span', { class: 'word' }, w.de)),
-    el('div', { class: 'meta' }, [w.pos, w.area].filter(Boolean).join(' · ')),
+    el('div', { class: 'meta' }, metaText(w)),
   );
+}
+
+function metaText(w) {
+  const pos = w.kind === 'idiom' && /^idiom$/i.test(w.pos) ? '' : w.pos;
+  return [w.kind === 'idiom' ? 'Redewendung' : '', pos, w.area].filter(Boolean).join(' · ');
+}
+
+function countLabel(n) {
+  const { kind } = state.settings;
+  if (kind === 'idiom') return `${n} ${n === 1 ? 'Redewendung' : 'Redewendungen'}`;
+  if (kind === 'vocab') return `${n} ${n === 1 ? 'Vokabel' : 'Vokabeln'}`;
+  return `${n} ${n === 1 ? 'Eintrag' : 'Einträge'}`;
 }
 
 // Karteikarten
@@ -422,9 +476,10 @@ function renderCard(s, w) {
 
 // Quiz (Multiple Choice)
 function quizOptions(w, field) {
-  // Ablenker bevorzugt aus demselben Bereich, damit es nicht zu leicht wird
+  // Ablenker bevorzugt aus derselben Sparte und demselben Bereich, damit es nicht zu leicht wird
+  const score = (o) => (o.kind === w.kind) * 2 + (o.area === w.area);
   const others = shuffle(state.words.filter((o) => o.id !== w.id && o[field] && o[field] !== w[field]))
-    .sort((a, b) => (b.area === w.area) - (a.area === w.area));
+    .sort((a, b) => score(b) - score(a));
   const picks = [];
   for (const o of others) {
     if (picks.length === 3) break;
@@ -434,7 +489,7 @@ function quizOptions(w, field) {
 }
 
 function renderQuiz(s, w) {
-  if (state.words.length < 2) return el('div', { class: 'state' }, 'Für das Quiz werden mindestens zwei Vokabeln benötigt.');
+  if (state.words.length < 2) return el('div', { class: 'state' }, 'Für das Quiz werden mindestens zwei Einträge benötigt.');
   const enFirst = state.settings.dir === 'en-de';
   const field = enFirst ? 'de' : 'en';
   if (!s.options) s.options = quizOptions(w, field);
@@ -510,7 +565,7 @@ function checkTyped(input, solution) {
 function renderWrite(s, w) {
   const input = el('input', {
     type: 'text', class: 'answer', lang: 'en', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false',
-    placeholder: 'Englische Vokabel eingeben …', disabled: s.answered, 'aria-label': 'Antwort',
+    placeholder: w.kind === 'idiom' ? 'Englische Redewendung eingeben …' : 'Englische Vokabel eingeben …', disabled: s.answered, 'aria-label': 'Antwort',
   });
   input.value = s.typed;
 
@@ -576,6 +631,9 @@ function setupEvents() {
     render();
   }));
 
+  const kind = $('#f-kind');
+  kind.value = state.settings.kind;
+  kind.addEventListener('change', () => { state.settings.kind = kind.value; saveSettings(); state.session = null; render(); });
   const area = $('#f-area');
   area.addEventListener('change', () => { state.settings.area = area.value; saveSettings(); state.session = null; render(); });
   const scope = $('#f-scope');

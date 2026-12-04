@@ -22,12 +22,19 @@
   </nav>
 
   <section class="filters">
+    <label>Sparte
+      <select id="f-kind">
+        <option value="">Vokabeln &amp; Redewendungen</option>
+        <option value="vocab">Nur Vokabeln</option>
+        <option value="idiom">Nur Redewendungen</option>
+      </select>
+    </label>
     <label>Bereich
       <select id="f-area"><option value="">Alle Bereiche</option></select>
     </label>
     <label>Auswahl
       <select id="f-scope">
-        <option value="all">Alle Vokabeln</option>
+        <option value="all">Alle</option>
         <option value="due">Heute fällig</option>
         <option value="new">Neu (letzte 7 Tage)</option>
       </select>
@@ -42,7 +49,7 @@
       <select id="f-pos"><option value="">Alle Wortarten</option></select>
     </label>
     <label class="list-only search">Suche
-      <input type="search" id="f-search" placeholder="Vokabel, Deutsch, Erklärung …" autocomplete="off">
+      <input type="search" id="f-search" placeholder="Vokabel, Redewendung, Deutsch …" autocomplete="off">
     </label>
   </section>
 

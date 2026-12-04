@@ -236,6 +236,7 @@ kbd {
   text-transform: uppercase;
 }
 .badge.new { background: #ffe9b8; color: #8a5a00; }
+.badge.idiom { background: #e3dcff; color: #4b2fa3; }
 
 /* ---------- Lernmodi ---------- */
 
